@@ -4,9 +4,11 @@ page a few calls for managing strats (add from a StratSketch link, refresh, rena
 import ctypes
 import functools
 import os
+import socket
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import uuid
 from ctypes import POINTER, WINFUNCTYPE, byref, c_long, c_ulong, c_ushort, c_void_p, c_wchar_p
@@ -96,17 +98,46 @@ def make_shortcut(shortcut=SHORTCUT, target=LAUNCH_TARGET, args=LAUNCH_ARGS, fol
     return str(shortcut)
 
 
+PID_FILE = DATA / "app.pid"  # the running copy's process id, so a later launch can end it if it lost its window
+
+
 def _already_open() -> bool:
-    """If the app is already open, bring its window to the front."""
+    """If the app is already open, bring its window to the front. A copy that is running with no window is a
+    leftover that would block every launch (each just gave way to it and nothing appeared): end it and carry on."""
     kernel32.CreateMutexW(None, False, f"WoTStrats-{PORT}")  # released by Windows when this process ends
     if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
         return False
-    hwnd = user32.FindWindowW(None, TITLE)
-    if hwnd:
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        user32.SetForegroundWindow(hwnd)
-    return True
+    for _ in range(20):  # the other copy may still be starting: give its window five seconds to appear
+        hwnd = user32.FindWindowW(None, TITLE)
+        if hwnd:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            return True
+        time.sleep(0.25)
+    _end_leftover()
+    return False
+
+
+def _end_leftover():
+    """End the copy recorded in PID_FILE, if that process is still this app (same program file)."""
+    try:
+        pid = int(PID_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    kernel32.OpenProcess.restype = c_void_p
+    handle = kernel32.OpenProcess(0x1001, False, pid)  # terminate + query limited information
+    if not handle:
+        return
+    name = ctypes.create_unicode_buffer(1024)
+    size = c_ulong(1024)
+    kernel32.QueryFullProcessImageNameW(c_void_p(handle), 0, name, byref(size))
+    ours = {str(Path(x).resolve()).lower() for x in (sys.executable, getattr(sys, "_base_executable", sys.executable))}
+    if str(Path(name.value).resolve()).lower() in ours and pid != os.getpid():
+        kernel32.TerminateProcess(c_void_p(handle), 0)
+        kernel32.WaitForSingleObject(c_void_p(handle), 3000)
+        log(f"ended a leftover copy with no window (process {pid})")
+    kernel32.CloseHandle(c_void_p(handle))
 
 
 def storage() -> Path:
@@ -139,9 +170,29 @@ class _Handler(SimpleHTTPRequestHandler):
         pass
 
 
-def _serve():
-    server = ThreadingHTTPServer((HOST, PORT), functools.partial(_Handler, directory=str(ROOT)))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+class _Server(ThreadingHTTPServer):
+    # Python's default lets two programs listen on one port on Windows, and then whichever started first answers
+    # for both: with another app already on our port, this window showed that app's "not found" page.
+    allow_reuse_address = False
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)  # nobody shares ours either
+        super().server_bind()
+
+
+def _serve() -> int:
+    """Serve this folder on PORT, or the next free port if another program has it. Returns the port used."""
+    handler = functools.partial(_Handler, directory=str(ROOT))
+    for port in range(PORT, PORT + 20):
+        try:
+            server = _Server((HOST, port), handler)
+        except OSError:
+            continue
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        if port != PORT:
+            log(f"port {PORT} is taken by another program; using {port}")
+        return port
+    raise OSError(f"no free port from {PORT} to {PORT + 19}")
 
 
 class _Api:
@@ -178,12 +229,14 @@ class _Api:
 def _run():
     if _already_open():
         return
+    DATA.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(str(os.getpid()))
     shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     import webview  # slow to load, and only the window needs it
 
     build()  # pick up template or data changes since the last run
-    _serve()
-    window = webview.create_window(TITLE, f"http://{HOST}:{PORT}/index.html", js_api=_Api(), maximized=True,
+    port = _serve()
+    window = webview.create_window(TITLE, f"http://{HOST}:{port}/index.html", js_api=_Api(), maximized=True,
                                    background_color=BACKGROUND, text_select=True, zoomable=True)
 
     def boot():
@@ -205,7 +258,12 @@ def _run():
         except Exception:
             log(traceback.format_exc())
 
+    # Closing the window must end the process whatever else is still running in it; a copy left behind
+    # without a window is what blocks the next launch.
+    window.events.closed += lambda: threading.Timer(2, os._exit, [0]).start()
     webview.start(boot, gui="edgechromium", private_mode=False, storage_path=str(storage()), icon=str(ICON))
+    PID_FILE.unlink(missing_ok=True)
+    os._exit(0)
 
 
 def main():

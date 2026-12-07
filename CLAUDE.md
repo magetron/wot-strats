@@ -5,7 +5,9 @@ on-page instructions unless he asks. Keep replies short.
 
 - Run: `.venv/Scripts/python -m strats app`. Other commands: `import <link> [--label X]`, `build`, `shortcut`.
 - The window (`strats/window.py`) follows banker's `window.py`: pywebview on Edge WebView2, its own taskbar identity,
-  a local server on port 54331 serving this folder, failures logged to `data/strats.log` (pythonw has no console).
+  a local server on port 54331 (the next free one if another program has it) serving this folder, failures logged to `data/strats.log` (pythonw has no console).
+- One copy at a time (a named mutex). A launch that finds a copy with no window ends it (`data/app.pid`) and opens;
+  closing the window force-exits the process. A windowless leftover used to block every launch silently.
 - The page is `strats/page.template.html`; `build.py` inlines fonts and data into `index.html`. After editing the
   template run `python -m strats build` (the app also rebuilds when it opens).
 - `data/`, `maps/` and `index.html` are fetched or built, and git-ignored. Don't downscale the maps (2880px originals).
